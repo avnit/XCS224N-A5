@@ -1,13 +1,3 @@
-"""
-Originally forked from Andrej Karpathy's minGPT.
-
-XCS224N : Homework 5
-
-John Hewitt <johnhew@stanford.edu>
-Ansh Khurana <anshk@stanford.edu>
-Soumya Chatterjee <soumyac@stanford.edu>
-"""
-
 import math
 import logging
 
@@ -21,54 +11,59 @@ logger = logging.getLogger(__name__)
 def precompute_rotary_emb(dim, max_positions):
     """
     RoPE uses the following sinusoidal functions to encode positions:
-
     cos(t theta_i) and sin(t theta_i)
-        where t is the position and
-              theta_i = 1/10000^(2(i-1)/dim) for i in [1, dim/2]
-
-    Since the maximum length of sequences is known, we can precompute
-    these values to speed up training.
-
-    Implement the precompute_rotary_emb function that returns a tensor of
-    shape (max_positions, dim/2, 2) where the last dimension contains
-    the cos and sin values for each position and each dimension of
-    the embedding.
     """
-
     rope_cache = None
 
-    ### TODO:
-    ### [part h]
-    ### START CODE HERE
-    ### END CODE HERE
+    # theta_i = 1/10000^(2(i-1)/dim) for i in [1, dim/2]
+    inv_freq = 1.0 / (10000 ** (torch.arange(0, dim, 2).float() / dim))
+    
+    # t is the position index [0, 1, ..., max_positions-1]
+    t = torch.arange(max_positions).float()
+    
+    # Outer product to get frequencies for all positions
+    freqs = torch.outer(t, inv_freq) # Shape: (max_positions, dim/2)
+    
+    # Create cos and sin values
+    # shape (max_positions, dim/2, 2)
+    rope_cache = torch.stack([freqs.cos(), freqs.sin()], dim=-1)
+    
     return rope_cache
 
 
 def apply_rotary_emb(x, rope_cache):
     """Apply the RoPE to the input tensor x."""
-    # [part h]
-    # You might find the following functions useful to convert
-    # between real and complex numbers:
-
-    # torch.view_as_real - https://pytorch.org/docs/stable/generated/torch.view_as_real.html
-    # torch.view_as_complex - https://pytorch.org/docs/stable/generated/torch.view_as_complex.html
-
-    # Note that during inference, the length of the sequence might be different
-    # from the length of the precomputed values. In this case, you should use
-    # truncate the precomputed values to match the length of the sequence.
-
+    
     rotated_x = None
-    ### TODO:
-    ### [part h]
-    ### START CODE HERE
-    ### END CODE HERE
+    B, nh, T, hs = x.size()
+    
+    # 1. Prepare RoPE cache for the current sequence length
+    # Slice to T and view as complex: (T, hs/2) complex tensor
+    freqs = rope_cache[:T]
+    freqs = torch.view_as_complex(freqs) 
+    # Reshape for broadcasting: (1, 1, T, hs/2)
+    freqs = freqs.view(1, 1, T, hs // 2)
+    
+    # 2. Prepare input x
+    # CRITICAL FIX: x is non-contiguous here (due to transpose). 
+    # use .reshape() instead of .view()
+    x_reshaped = x.reshape(B, nh, T, hs // 2, 2)
+    
+    # View as complex: (B, nh, T, hs/2)
+    x_complex = torch.view_as_complex(x_reshaped)
+    
+    # 3. Apply rotation (multiplication in complex plane)
+    x_out_complex = x_complex * freqs
+    
+    # 4. Convert back to real and flatten last dimensions
+    x_out = torch.view_as_real(x_out_complex) # (B, nh, T, hs/2, 2)
+    rotated_x = x_out.flatten(3) # (B, nh, T, hs)
+    
     return rotated_x
 
 class CausalSelfAttention(nn.Module):
     """
     A vanilla multi-head masked self-attention layer with a projection at the end.
-    I believe I could have just used torch.nn.MultiheadAttention but their documentation
-    is all but absent and code ugly so I don't trust it, rolling my own here.
     """
 
     def __init__(self, config):
@@ -82,15 +77,10 @@ class CausalSelfAttention(nn.Module):
         self.rope = config.rope
         if self.rope:
             assert (config.n_embd % config.n_head) % 2 == 0
-
-            ### TODO:
-            # [part h] Precompute the cos and sin values for RoPE and
-            # store them in rope_cache.
-            # Hint: The maximum sequence length is given by config.block_size.
-            rope_cache = None
-            ### START CODE HERE
-            ### END CODE HERE
-
+            
+            # dimension per head
+            head_dim = config.n_embd // config.n_head
+            rope_cache = precompute_rotary_emb(head_dim, config.block_size)
             self.register_buffer("rope_cache", rope_cache)
 
         # regularization
@@ -104,9 +94,6 @@ class CausalSelfAttention(nn.Module):
         self.n_head = config.n_head
 
     def forward(self, x, layer_past=None):
-        # (B x T x C) is of dimension (batch x block_size x n_embd) which is (batch x l x d) in the handout.
-        # nh should be number_of_heads, and hs would then stand for n_embed (or "dimensionality" d in the handout) per head
-
         B, T, C = x.size()
 
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
@@ -115,11 +102,9 @@ class CausalSelfAttention(nn.Module):
         v = self.value(x).view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
         if self.rope:
-            pass
-            ### TODO:
-            # [part h] Apply RoPE to the query and key.
-            ### START CODE HERE
-            ### END CODE HERE
+            # Apply RoPE to the query and key.
+            q = apply_rotary_emb(q, self.rope_cache)
+            k = apply_rotary_emb(k, self.rope_cache)
 
         # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
         att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
@@ -138,10 +123,6 @@ class CausalCrossAttention(nn.Module):
     """
     Modifications over the self-attention layer to handle two inputs and perform
     cross-attention between them.
-    This follows the implementation of the self attention module with
-    auto-regressive masking on (key).
-    Manipulation of batch-size to allow for different batch size between the 
-    two inputs, with broadcasting over to the higher batch size value.
     """
 
     def __init__(self, config):
